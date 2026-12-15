@@ -1,0 +1,1175 @@
+# ============================================================
+# APP FACTORY v4.3 — FULLY ASSEMBLED
+# Navigation-aware exhaustive crawl + item options/modifiers
+# pip install fastapi uvicorn pydantic
+# uvicorn app:app --reload --port 8000
+# Open: http://localhost:8000
+# ============================================================
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from pydantic import BaseModel
+from typing import List
+from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlparse
+from html.parser import HTMLParser
+from collections import deque
+import hashlib, re, uuid, json, ipaddress, socket
+
+app = FastAPI(title="App Factory")
+
+def slug(s):
+    return re.sub(r"[^a-z0-9-]", "", (s or "item").lower().replace(" ", "-")).strip("-") or "item"
+
+# ---------------- Models ----------------
+class OptionChoice(BaseModel):
+    id: str = ""
+    name: str
+    price_delta_minor: int = 0
+
+class OptionGroup(BaseModel):
+    id: str = ""
+    name: str
+    required: bool = False
+    min_select: int = 0
+    max_select: int = 1        # 1 = pick one; >1 = pick many
+    choices: List[OptionChoice] = []
+
+class Item(BaseModel):
+    id: str = ""
+    name: str
+    price_minor: int
+    description: str = ""
+    category: str = "Featured"
+    image: str = ""
+    option_groups: List[OptionGroup] = []
+
+class Service(BaseModel):
+    name: str
+    description: str = ""
+    image: str = ""
+    price_note: str = "Request a quote"
+
+class HeaderText(BaseModel):
+    id: str = ""
+    text: str
+    x: float = 8
+    y: float = 18
+    w: float = 84
+    font_size: int = 30
+    color: str = "#ffffff"
+    align: str = "left"
+    bold: bool = True
+
+class PageCfg(BaseModel):
+    id: str = ""
+    title: str
+    kind: str = "catalog"        # catalog | services
+    categories: List[str] = []
+
+class TickerItem(BaseModel):
+    id: str = ""
+    text: str
+    target_type: str = "item"   # item | page | url
+    target: str = ""
+
+class Spec(BaseModel):
+    tenant_id: str = ""
+    display_name: str
+    tagline: str = ""
+    archetype: str = "retail"
+    currency: str = "USD"
+    primary_color: str = "#6d28d9"
+    accent_color: str = "#f59e0b"
+    hero_media: str = ""
+    hero_media_type: str = "image"  # image | video
+    header_texts: List[HeaderText] = []
+    pages: List[PageCfg] = []
+    ticker_items: List[TickerItem] = []
+    items: List[Item] = []
+    services: List[Service] = []
+
+class CartLine(BaseModel):
+    item_id: str
+    qty: int
+    choice_ids: List[str] = []
+    notes: str = ""
+
+class Checkout(BaseModel):
+    tenant_id: str
+    lines: List[CartLine]
+    customer_name: str
+    email: str
+    card_brand: str = "card"
+    card_last4: str  # full card number NEVER leaves the browser
+
+class ImportRequest(BaseModel):
+    url: str
+
+TENANTS = {}
+
+def spec_hash(s):
+    return hashlib.sha256(s.model_dump_json().encode()).hexdigest()[:16]
+
+def save(spec: Spec):
+    if not spec.tenant_id:
+        spec.tenant_id = slug(spec.display_name)
+    seen = set()
+    for i in spec.items:
+        if i.price_minor < 0:
+            raise HTTPException(422, f"Negative price: {i.name}")
+        if not i.id:
+            i.id = slug(i.name)
+        base, n = i.id, 2
+        while i.id in seen:
+            i.id = f"{base}-{n}"; n += 1
+        seen.add(i.id)
+        for g in i.option_groups:
+            if not g.id: g.id = slug(g.name)
+            cseen = set()
+            for c in g.choices:
+                if not c.id: c.id = g.id + "-" + slug(c.name)
+                b, m = c.id, 2
+                while c.id in cseen: c.id = f"{b}-{m}"; m += 1
+                cseen.add(c.id)
+    for t in spec.header_texts:
+        if not t.id: t.id = "txt-" + uuid.uuid4().hex[:6]
+    for p in spec.pages:
+        if not p.id: p.id = slug(p.title)
+    for t in spec.ticker_items:
+        if not t.id: t.id = "tick-" + uuid.uuid4().hex[:6]
+    if not spec.pages:
+        spec.pages = [PageCfg(id="home", title="Home", kind="catalog", categories=[])]
+    TENANTS[spec.tenant_id] = spec
+    return spec
+
+# ---------------- Seed demo tenant ----------------
+IMG = "https://images.unsplash.com/"
+save(Spec(display_name="GT-4 Ohio Art Prints", tagline="Made to order in Ohio",
+    archetype="print_on_demand", primary_color="#111827", accent_color="#f59e0b",
+    hero_media=IMG+"photo-1541961017774-22349e4a1262?w=1600",
+    header_texts=[HeaderText(text="GT-4 Ohio Art Prints", x=7, y=14, w=86, font_size=32),
+                  HeaderText(text="Museum-quality prints for your walls", x=7, y=48, w=80, font_size=17, bold=False)],
+    pages=[PageCfg(id="home", title="Home"), PageCfg(id="prints", title="Prints", categories=["Prints"])],
+    ticker_items=[TickerItem(text="Browse all prints", target_type="page", target="prints")],
+    items=[Item(name="Canvas Print", price_minor=4900, category="Prints",
+                description="Gallery-wrapped canvas. Ships in 3-5 business days.",
+                image=IMG+"photo-1541961017774-22349e4a1262?w=900",
+                option_groups=[
+                    OptionGroup(name="Size", required=True, min_select=1, max_select=1, choices=[
+                        OptionChoice(name="12x18", price_delta_minor=0),
+                        OptionChoice(name="18x24", price_delta_minor=2000),
+                        OptionChoice(name="24x36", price_delta_minor=4500)]),
+                    OptionGroup(name="Extras", required=False, min_select=0, max_select=99, choices=[
+                        OptionChoice(name="Gift wrap", price_delta_minor=500),
+                        OptionChoice(name="Rush production", price_delta_minor=1500)])]),
+           Item(name="Custom Commission", price_minor=15000, category="Prints",
+                description="Original piece from your photo. 7-10 business days.",
+                image=IMG+"photo-1460661419201-fd4cecdf8a8b?w=900",
+                option_groups=[OptionGroup(name="Finish", required=True, min_select=1, max_select=1, choices=[
+                    OptionChoice(name="Matte"), OptionChoice(name="Gloss", price_delta_minor=1000)])])]))
+
+# ============================================================
+# CRAWLER v4.3 - NAVIGATION-AWARE EXHAUSTIVE CRAWL + OPTIONS
+# ============================================================
+PRICE_RE = re.compile(r"\$\s*(\d{1,4})(?:\.(\d{2}))?\b")
+DELTA_RE = re.compile(r"\+\s*\$\s*(\d{1,4})(?:\.(\d{2}))?\b")
+VOID_TAGS = {"img","br","hr","meta","link","input","source","wbr"}
+MAX_PAGES = 80
+SKIP_EXT = (".pdf",".jpg",".jpeg",".png",".gif",".svg",".zip",".mp4",".mp3",".css",".js",".xml")
+SKIP_PATH = ("wp-admin","wp-login","/cart","/checkout","/login","/account","/feed","privacy","terms","/blog")
+OFFER_WORDS = ("menu","catalog","shop","store","product","order","service","offering","pricing","package","collection","booking","treatment","program","class")
+GROUP_WORDS = ("size","crust","sauce","cheese","flavor","flavour","color","colour","material","style",
+               "topping","toppings","extra","extras","add-on","addons","add on","side","sides",
+               "option","options","choice","choices","upgrade","upgrades","package","duration","quantity")
+MULTI_WORDS = ("topping","extra","add-on","addon","add on","side","upgrade","accessor")
+GENERIC_NAV = ("home","menu","order","order online","shop","store","welcome","index")
+BAD_NAME = ("total","subtotal","checkout","cart","order online","call us","directions","copyright","privacy","read more","learn more")
+
+def assert_public_url(url: str):
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise HTTPException(422, "Enter a valid http(s) URL")
+    if p.hostname.lower() == "localhost":
+        raise HTTPException(422, "Local URLs are not allowed")
+    try: infos = socket.getaddrinfo(p.hostname, None)
+    except Exception: raise HTTPException(422, "Could not resolve that host")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise HTTPException(422, "Private/internal URLs are not allowed")
+
+def same_site(a, b):
+    return (a or "").lower().removeprefix("www.") == (b or "").lower().removeprefix("www.")
+
+def norm_url(u):
+    p = urlparse(u)
+    return p._replace(fragment="", query="").geturl().rstrip("/") or u.rstrip("/")
+
+def crawlable(u):
+    low = u.lower()
+    return urlparse(u).scheme in ("http","https") and not any(low.endswith(e) for e in SKIP_EXT) and not any(s in low for s in SKIP_PATH)
+
+def page_score(u):
+    low = u.lower()
+    s = 5 if urlparse(u).path in ("", "/") else 0
+    return s + sum(10 for w in OFFER_WORDS if w in low)
+
+class Node:
+    __slots__ = ("tag","attrs","children","texts","parent")
+    def __init__(self, tag, attrs, parent=None):
+        self.tag, self.attrs, self.parent = tag, attrs, parent
+        self.children, self.texts = [], []
+
+class DOMParser(HTMLParser):
+    def __init__(self, base):
+        super().__init__(convert_charrefs=True)
+        self.base = base; self.root = Node("root", {}); self.stack = [self.root]
+        self.title, self.meta, self.images, self.links, self.jsonld = "", {}, [], [], []
+        self._sb = self._tb = None
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs); node = Node(tag, a, self.stack[-1]); self.stack[-1].children.append(node)
+        if tag == "meta":
+            k = (a.get("property") or a.get("name") or "").lower()
+            if k and a.get("content"): self.meta[k] = a["content"].strip()
+        if tag == "img":
+            src = a.get("src") or a.get("data-src") or a.get("data-lazy-src") or ""
+            if src and not src.startswith("data:"): self.images.append(urljoin(self.base, src))
+        if tag == "a" and a.get("href"):
+            self.links.append((urljoin(self.base, a["href"]), a.get("title","")))
+        if tag == "script" and "ld+json" in (a.get("type") or ""): self._sb = []
+        if tag == "title": self._tb = []
+        if tag not in VOID_TAGS: self.stack.append(node)
+    def handle_endtag(self, tag):
+        if tag == "script" and self._sb is not None:
+            self.jsonld.append("".join(self._sb)); self._sb = None
+        if tag == "title" and self._tb is not None:
+            self.title = re.sub(r"\s+", " ", "".join(self._tb)).strip(); self._tb = None
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag: del self.stack[i:]; break
+    def handle_data(self, data):
+        if self._sb is not None: self._sb.append(data)
+        if self._tb is not None: self._tb.append(data)
+        self.stack[-1].texts.append(data)
+
+def node_text(n):
+    parts = list(n.texts)
+    for c in n.children: parts.append(node_text(c))
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+def walk(n, out=None):
+    out = out if out is not None else []
+    out.append(n)
+    for c in n.children: walk(c, out)
+    return out
+
+def descendants(n):
+    out = []
+    for c in n.children: walk(c, out)
+    return out
+
+def first_desc(n, tags, class_words=()):
+    for d in descendants(n):
+        if d.tag in tags:
+            cls = (d.attrs.get("class") or "").lower()
+            if not class_words or any(w in cls for w in class_words):
+                if node_text(d): return d
+    return None
+
+def price_cents(m): return int(m.group(1))*100 + int(m.group(2) or 0)
+def clean_name(t): return re.sub(r"\s+", " ", PRICE_RE.sub("", t or "")).strip(" -–—•·|.$:")[:80]
+def valid_name(t): return 2 <= len(t or "") <= 80 and not any(w in t.lower() for w in BAD_NAME) and len(t.split()) <= 10
+
+def infer_category(name, desc, fallback="Menu"):
+    if fallback and fallback.lower() not in ("menu","home","featured",""):
+        return fallback
+    t = (name + " " + desc).lower()
+    for cat, words in [("Pizza",["pizza","pepperoni","margherita"]),("Pasta",["pasta","spaghetti","lasagna","alfredo"]),
+        ("Salads",["salad"]),("Sandwiches",["sandwich","hoagie","wrap","panini"]),("Appetizers",["wings","breadsticks","appetizer"]),
+        ("Desserts",["cake","cookie","brownie","cheesecake"]),("Drinks",["coke","pepsi","lemonade","soda"]),
+        ("Bakery",["bread","muffin","croissant"]),("Coffee",["coffee","espresso","latte"])]:
+        if any(w in t for w in words): return cat
+    return fallback or "Menu"
+
+# ---------- Options parsing ----------
+def parse_choice(raw):
+    raw = re.sub(r"\s+", " ", (raw or "")).strip(" -–—•·|")
+    if not raw or len(raw) > 60: return None
+    dm = DELTA_RE.search(raw); delta = price_cents(dm) if dm else 0
+    m = PRICE_RE.search(raw)
+    if m and not dm: delta = price_cents(m)
+    name = DELTA_RE.sub("", PRICE_RE.sub("", raw)).strip(" -–—•·|()")
+    name = re.sub(r"\s+", " ", name)
+    if len(name) < 1 or len(name) > 50: return None
+    if any(w in name.lower() for w in BAD_NAME): return None
+    return OptionChoice(name=name[:50], price_delta_minor=delta)
+
+def split_choices(text):
+    out = []
+    for p in re.split(r"[,;•·\n]| or | and ", text or ""):
+        c = parse_choice(p)
+        if c: out.append(c)
+    return out[:24]
+
+def make_group(name, choices, required_hint=""):
+    name = re.sub(r"\s+", " ", (name or "Options")).strip(" :.-")[:40].title()
+    if not name or not choices: return None
+    seen, uniq = set(), []
+    for c in choices:
+        if c.name.lower() in seen: continue
+        seen.add(c.name.lower()); uniq.append(c)
+    if not uniq: return None
+    multi = any(w in name.lower() for w in MULTI_WORDS)
+    req = ("required" in required_hint.lower()) or name.lower() in ("size","crust","package","duration")
+    return OptionGroup(name=name, required=req, min_select=1 if req else 0,
+                       max_select=99 if multi else 1, choices=uniq)
+
+def dedupe_groups(groups):
+    out, seen = [], {}
+    for g in groups:
+        if g is None: continue
+        k = g.name.lower()
+        if k not in seen: out.append(g); seen[k] = g
+        else:
+            have = {c.name.lower() for c in seen[k].choices}
+            seen[k].choices += [c for c in g.choices if c.name.lower() not in have]
+    return out[:6]
+
+def groups_from_forms(container):
+    groups, by_name = [], {}
+    for d in descendants(container):
+        if d.tag == "select":
+            gname = (d.attrs.get("name") or d.attrs.get("id") or "Options").replace("-", " ").replace("_", " ")
+            choices = []
+            for o in descendants(d):
+                if o.tag == "option":
+                    c = parse_choice(node_text(o) or o.attrs.get("value", ""))
+                    if c: choices.append(c)
+            g = make_group(gname, choices)
+            if g: groups.append(g)
+        if d.tag == "input" and (d.attrs.get("type") or "").lower() in ("radio", "checkbox"):
+            gname = (d.attrs.get("name") or "Options").replace("-", " ").replace("_", " ")
+            label_text = node_text(d.parent) if d.parent else ""
+            c = parse_choice(label_text or d.attrs.get("value", ""))
+            if c: by_name.setdefault(gname, []).append(c)
+    for gname, choices in by_name.items():
+        g = make_group(gname, choices)
+        if g: groups.append(g)
+    return groups
+
+TEXT_GROUP_RE = re.compile(
+    r"(choose|select|pick|add|extra|available|choice of|option of)?\s*"
+    r"(size|sizes|crust|sauce|cheese|flavor|flavour|color|colour|material|style|toppings?|extras?|add[\s\-]?ons?|sides?|options?|upgrades?|package|duration)"
+    r"\s*[:\-–]\s*([^\.]{3,180})", re.I)
+
+def groups_from_text(text, multi_prices=None):
+    groups = []
+    for m in TEXT_GROUP_RE.finditer(text or ""):
+        g = make_group(m.group(2), split_choices(m.group(3)), m.group(0))
+        if g: groups.append(g)
+    if multi_prices and len(multi_prices) > 1:
+        low = (text or "").lower(); labels = []
+        for word in ("small","medium","large","extra large","personal","regular","family"):
+            if word in low: labels.append(word.title())
+        if len(labels) >= 2:
+            base = min(multi_prices)
+            choices = [OptionChoice(name=labels[i], price_delta_minor=max(0, multi_prices[i]-base))
+                       for i in range(min(len(labels), len(multi_prices)))]
+            g = make_group("Size", choices, "required")
+            if g: groups.append(g)
+    return groups
+
+def container_options(container, text):
+    return dedupe_groups(groups_from_forms(container) +
+                         groups_from_text(text, [price_cents(m) for m in PRICE_RE.finditer(text)]))
+
+def global_page_groups(parser):
+    groups = []
+    for n in walk(parser.root):
+        if n.tag in ("h2","h3","h4","legend","label"):
+            t = node_text(n)
+            if any(w in t.lower() for w in GROUP_WORDS) and len(t) <= 40:
+                parent = n.parent
+                if parent is not None:
+                    g = make_group(t, split_choices(
+                        re.split(re.escape(t), node_text(parent), flags=re.I)[-1][:300] if t in node_text(parent) else ""))
+                    if g: groups.append(g)
+    return dedupe_groups(groups)
+
+def group_applies(group, item):
+    g = group.name.lower()
+    hay = (item.name + " " + item.category + " " + item.description).lower()
+    if "topping" in g:
+        return any(w in hay for w in ("pizza","burger","sandwich","salad","bowl","taco","burrito","nacho"))
+    return True
+
+# ---------- Extraction layers (category-aware) ----------
+def jsonld_items(parser, page_cat="Menu"):
+    items = []
+    def price_of(offers):
+        if isinstance(offers, list): offers = offers[0] if offers else {}
+        if isinstance(offers, dict):
+            try: return int(round(float(str(offers.get("price","")).replace("$",""))*100))
+            except Exception: return None
+        return None
+    def visit(o, cat=None):
+        cat = cat or page_cat
+        if isinstance(o, dict):
+            typ = str(o.get("@type",""))
+            if any(k in typ for k in ("MenuItem","Product")) and o.get("name"):
+                c = price_of(o.get("offers", {}))
+                if c: items.append(Item(name=str(o["name"])[:80], price_minor=c,
+                        description=str(o.get("description",""))[:240],
+                        category=infer_category(str(o["name"]), str(o.get("description","")), cat),
+                        image=o["image"] if isinstance(o.get("image"), str) else "",
+                        option_groups=dedupe_groups(groups_from_text(str(o.get("description",""))))))
+            for key in ("hasMenuItem","hasMenuSection","itemListElement","@graph"):
+                if key in o:
+                    sub = o[key]
+                    visit(sub, str(sub.get("name", cat))[:40] if isinstance(sub, dict) and key == "hasMenuSection" else cat)
+            for v in o.values():
+                if isinstance(v, (dict, list)): visit(v, cat)
+        elif isinstance(o, list):
+            for v in o: visit(v, cat)
+    for raw in parser.jsonld:
+        try: visit(json.loads(raw))
+        except Exception: continue
+    return items
+
+def dom_items(parser, page_cat="Menu"):
+    nodes = walk(parser.root)
+    cat_before, current = {}, page_cat
+    for n in nodes:
+        cat_before[id(n)] = current
+        if n.tag in ("h2","h3"):
+            t = node_text(n)
+            if t and not PRICE_RE.search(t) and len(t) <= 50 and valid_name(t):
+                current = t.title()
+    cands = []
+    for n in nodes:
+        if n.tag not in ("div","li","article","tr","section","td","span"): continue
+        text = node_text(n)
+        if not (10 <= len(text) <= 700): continue
+        if not (1 <= len(PRICE_RE.findall(text)) <= 6): continue
+        heading = (first_desc(n, ("h3","h4","h5"), ("name","title","item"))
+                   or first_desc(n, ("h3","h4","h5","strong","b"))
+                   or first_desc(n, ("span","div","a"), ("name","title")))
+        if heading is None: continue
+        name = clean_name(node_text(heading))
+        if not valid_name(name): continue
+        cands.append((n, name))
+    ids = {id(n) for n, _ in cands}
+    items, seen = [], set()
+    for n, name in cands:
+        if any(id(d) in ids for d in descendants(n)): continue
+        text = node_text(n)
+        cents = [price_cents(m) for m in PRICE_RE.finditer(text)]
+        desc_n = first_desc(n, ("p",))
+        desc = node_text(desc_n) if desc_n else ""
+        if name.lower() in desc.lower()[:len(name)+4]: desc = ""
+        desc = PRICE_RE.sub("", desc).strip(" -–—•·|")[:240]
+        opts = container_options(n, text)
+        if not any(g.name.lower() == "size" for g in opts) and len(cents) > 1:
+            desc = (desc + " Options: " + " / ".join(f"${c/100:.2f}" for c in cents)).strip()
+        img_n = first_desc(n, ("img",)); image = ""
+        if img_n:
+            src = img_n.attrs.get("src") or img_n.attrs.get("data-src") or ""
+            if src and not src.startswith("data:"): image = urljoin(parser.base, src)
+        cat = cat_before.get(id(n), page_cat)
+        if cat.lower() in name.lower() or len(cat) < 3: cat = page_cat
+        key = (name.lower(), min(cents))
+        if key in seen: continue
+        seen.add(key)
+        items.append(Item(name=name, price_minor=min(cents), description=desc,
+                          category=infer_category(name, desc, cat), image=image, option_groups=opts))
+        if len(items) >= 100: break
+    return items
+
+def fallback_items(parser, page_cat="Menu"):
+    blocks = []
+    for n in walk(parser.root):
+        if n.tag in ("h3","h4","h5","p","li","td","strong","span","div") and not n.children:
+            t = node_text(n)
+            if t: blocks.append(t)
+    items, seen = [], set()
+    for i, t in enumerate(blocks):
+        m = PRICE_RE.search(t)
+        if not m: continue
+        name = clean_name(t[:m.start()])
+        if not valid_name(name):
+            for j in range(i-1, max(i-3, -1), -1):
+                if valid_name(clean_name(blocks[j])) and not PRICE_RE.search(blocks[j]):
+                    name = clean_name(blocks[j]); break
+            else: continue
+        if name.lower() in seen: continue
+        desc = ""
+        if i+1 < len(blocks) and not PRICE_RE.search(blocks[i+1]) and len(blocks[i+1]) > 12:
+            desc = blocks[i+1][:240]
+        seen.add(name.lower())
+        items.append(Item(name=name, price_minor=price_cents(m), description=desc,
+                          category=infer_category(name, desc, page_cat),
+                          option_groups=dedupe_groups(groups_from_text(desc))))
+        if len(items) >= 100: break
+    return items
+
+def merge_rich(target, new_items):
+    by = {i.name.lower(): i for i in target}
+    for it in new_items:
+        k = it.name.lower()
+        if k not in by: target.append(it); by[k] = it
+        else:
+            old = by[k]
+            if not old.image and it.image: old.image = it.image
+            if len(it.description) > len(old.description): old.description = it.description
+            if it.option_groups: old.option_groups = dedupe_groups(old.option_groups + it.option_groups)
+    return target
+
+def extract_items_page(parser, page_cat="Menu"):
+    items = []
+    for fn in (jsonld_items, dom_items, fallback_items):
+        items = merge_rich(items, fn(parser, page_cat))
+    globals_ = global_page_groups(parser)
+    if globals_:
+        for it in items:
+            have = {g.name.lower() for g in it.option_groups}
+            it.option_groups = dedupe_groups(it.option_groups +
+                [g for g in globals_ if g.name.lower() not in have and group_applies(g, it)])
+    return items[:100]
+
+def extract_services_page(parser):
+    out, seen = [], set()
+    for n in walk(parser.root):
+        if n.tag not in ("div","li","article","section"): continue
+        text = node_text(n)
+        if not (40 <= len(text) <= 500) or PRICE_RE.search(text): continue
+        heading = first_desc(n, ("h3","h4"), ("name","title")) or first_desc(n, ("h3","h4","strong"))
+        if heading is None: continue
+        name = clean_name(node_text(heading))
+        if not valid_name(name): continue
+        desc_n = first_desc(n, ("p",)); desc = node_text(desc_n) if desc_n else ""
+        if len(desc) < 30 or name.lower() in seen: continue
+        seen.add(name.lower())
+        img_n = first_desc(n, ("img",)); image = ""
+        if img_n:
+            src = img_n.attrs.get("src") or img_n.attrs.get("data-src") or ""
+            if src and not src.startswith("data:"): image = urljoin(parser.base, src)
+        out.append(Service(name=name, description=desc[:240], image=image))
+        if len(out) >= 24: break
+    return out
+
+# ---------- Navigation tree ----------
+def extract_nav(parser):
+    found, seen = [], set()
+    for n in walk(parser.root):
+        cls = (n.attrs.get("class") or "").lower()
+        if n.tag in ("nav","header") or any(w in cls for w in ("nav","menu","navigation")):
+            for d in descendants(n):
+                if d.tag != "a" or not d.attrs.get("href"): continue
+                title = re.sub(r"\s+", " ", node_text(d)).strip()
+                if not (2 <= len(title) <= 40): continue
+                if any(w in title.lower() for w in BAD_NAME): continue
+                u = urljoin(parser.base, d.attrs["href"])
+                if urlparse(u).scheme not in ("http","https"): continue
+                key = norm_url(u)
+                if key not in seen: seen.add(key); found.append((u, title))
+    return found
+
+# ---------- Fetch / discovery ----------
+def fetch_parse(url):
+    assert_public_url(url)
+    req = Request(url, headers={"User-Agent":"AppFactoryImporter/6.0 (+hackathon prototype)",
+                                "Accept":"text/html,application/xhtml+xml"})
+    with urlopen(req, timeout=12) as resp:
+        ct = resp.headers.get_content_type()
+        if "html" not in ct and ct != "text/plain":
+            raise HTTPException(422, f"Not an HTML page ({ct})")
+        raw = resp.read(3_000_000)
+    p = DOMParser(url); p.feed(raw.decode("utf-8", errors="ignore")); return p
+
+def fetch_text(url):
+    assert_public_url(url)
+    req = Request(url, headers={"User-Agent":"AppFactoryImporter/6.0"})
+    with urlopen(req, timeout=8) as r: return r.read(1_500_000).decode("utf-8", errors="ignore")
+
+def sitemap_urls(start_url, host, depth=0):
+    if depth > 2: return []
+    p = urlparse(start_url); root = f"{p.scheme}://{p.netloc}"; out = []
+    for path in ("/sitemap.xml","/sitemap_index.xml"):
+        try: raw = fetch_text(root+path)
+        except Exception: continue
+        for u in [x.strip() for x in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", raw)]:
+            if u.endswith(".xml") and depth < 2: out += sitemap_urls(u, host, depth+1)
+            elif same_site(urlparse(u).hostname, host) and crawlable(u): out.append(norm_url(u))
+    return out
+
+@app.post("/api/import-url")
+def import_url(req: ImportRequest):
+    start = req.url.strip()
+    try: first = fetch_parse(start)
+    except HTTPException: raise
+    except Exception as e: raise HTTPException(422, f"Could not fetch that URL: {e}")
+    host = urlparse(start).hostname
+
+    queue, seen_urls = deque(), set()
+    nav_titles, nav_order = {}, []
+    def enqueue(u, title=None, front=False):
+        u = norm_url(u)
+        if title and u not in nav_titles:
+            nav_titles[u] = title; nav_order.append((u, title))
+        if u not in seen_urls and crawlable(u) and same_site(urlparse(u).hostname, host):
+            seen_urls.add(u); queue.appendleft(u) if front else queue.append(u)
+    enqueue(start, front=True)
+    for u, t in reversed(extract_nav(first)): enqueue(u, t, front=True)
+    for u in sorted(sitemap_urls(start, host), key=lambda x: -page_score(x)): enqueue(u)
+    for href, _t in sorted(first.links, key=lambda x: -page_score(x[0])): enqueue(href)
+
+    all_items, all_services, per_page, pages_crawled = [], [], {}, []
+    while queue and len(pages_crawled) < MAX_PAGES:
+        page_url = queue.popleft()
+        try: parser = first if norm_url(page_url) == norm_url(start) else fetch_parse(page_url)
+        except Exception: continue
+        pages_crawled.append(page_url)
+        for u, t in reversed(extract_nav(parser)): enqueue(u, t, front=True)
+        for href, _t in sorted(parser.links, key=lambda x: -page_score(x[0])): enqueue(href)
+        nav_title = nav_titles.get(norm_url(page_url), "")
+        page_cat = nav_title if nav_title and nav_title.lower() not in GENERIC_NAV else "Menu"
+        page_items = extract_items_page(parser, page_cat)
+        all_items = merge_rich(all_items, page_items)
+        low = page_url.lower()
+        service_page = any(w in low for w in ("service","offering","what-we-do","solution","treatment","program"))
+        sv = []
+        if service_page or not page_items:
+            cand = extract_services_page(parser)
+            if service_page or len(cand) >= 3: sv = cand
+        have_s = {s.name.lower() for s in all_services}
+        all_services += [s for s in sv if s.name.lower() not in have_s]
+        per_page[page_url] = {"items": len(page_items), "services": len(sv),
+                               "option_groups": sum(len(i.option_groups) for i in page_items),
+                               "nav_title": nav_title}
+
+    items = all_items[:150]
+    item_names = {i.name.lower() for i in items}
+    services = [s for s in all_services if s.name.lower() not in item_names][:24]
+    name = (first.meta.get("og:site_name") or first.meta.get("og:title") or first.title or host.replace("www.","")).strip()
+    name = re.split(r"\s+[|\-–—]\s+", name)[0][:70] or "Imported Business"
+    tagline = (first.meta.get("description") or first.meta.get("og:description") or "")[:140]
+    hero = first.images[0] if first.images else ""
+    cats = sorted({i.category for i in items})
+
+    pages = [PageCfg(id="home", title="Home", kind="catalog", categories=[])]
+    built = set()
+    for _u, title in nav_order:
+        if title.lower() in GENERIC_NAV or title.lower() in built: continue
+        sec_cats = sorted({i.category for i in items
+                           if i.category.lower() == title.lower() or title.lower() in i.category.lower()})
+        if sec_cats:
+            built.add(title.lower())
+            pages.append(PageCfg(id=slug(title), title=title, kind="catalog", categories=sec_cats))
+    if not built and items:
+        pages.append(PageCfg(id="menu", title="Menu", kind="catalog", categories=cats))
+    if services:
+        pages.append(PageCfg(id="services", title="Services", kind="services", categories=[]))
+
+    tick = []
+    if items: tick.append(TickerItem(text=f"View our menu - {len(items)} items imported", target_type="page", target=pages[1].id if len(pages) > 1 else "home"))
+    if services: tick.append(TickerItem(text="View our services", target_type="page", target="services"))
+    with_opts = sum(1 for i in items if i.option_groups)
+    warnings = []
+    if not items and not services:
+        warnings.append("No offerings found on any crawled page - site may be JavaScript-rendered or blocking crawlers. PLUG-IN: headless-browser fetch.")
+    if items and not with_opts:
+        warnings.append("No option groups detected on the source site. Add them per item in the Options box in the Catalog editor.")
+    draft = Spec(display_name=name, tagline=tagline,
+        archetype="restaurant" if any(i.category in ("Pizza","Pasta","Bakery","Coffee") for i in items) else ("services" if services and not items else "retail"),
+        hero_media=hero, hero_media_type="image",
+        header_texts=[HeaderText(text=name, x=7, y=14, w=86, font_size=32),
+                      HeaderText(text=tagline or "Welcome - order online", x=7, y=48, w=82, font_size=16, bold=False)],
+        pages=pages, ticker_items=tick, items=items, services=services)
+    return {"draft": draft, "source_url": start, "items_found": len(items), "services_found": len(services),
+            "items_with_options": with_opts, "warnings": warnings,
+            "debug": {"pages_crawled": pages_crawled, "per_page": per_page,
+                      "nav_pages": [t for _u, t in nav_order], "categories": cats}}
+
+# ---------------- API ----------------
+@app.get("/health")
+def health():
+    return {"ok": True, "ai_enabled": False, "importer": "v4.3-nav-crawl", "tenants": list(TENANTS)}
+
+@app.post("/api/tenants")
+def publish(spec: Spec):
+    s = save(spec)
+    return {"tenant_id": s.tenant_id, "spec_hash": spec_hash(s),
+            "storefront": f"/t/{s.tenant_id}", "export": f"/t/{s.tenant_id}/export.json"}
+
+@app.get("/api/tenants")
+def list_tenants():
+    return [{"id": s.tenant_id, "name": s.display_name, "items": len(s.items), "hash": spec_hash(s)} for s in TENANTS.values()]
+
+@app.get("/api/tenants/{tid}")
+def get_tenant(tid: str):
+    s = TENANTS.get(tid)
+    if not s: raise HTTPException(404, "tenant not found")
+    return s
+
+def price_line(spec, line: CartLine):
+    item = next((i for i in spec.items if i.id == line.item_id), None)
+    if item is None or line.qty < 1: raise HTTPException(422, "invalid cart line")
+    chosen = {}
+    for g in item.option_groups:
+        for c in g.choices: chosen[c.id] = (g, c)
+    per_group, unit = {}, item.price_minor
+    for cid in line.choice_ids:
+        if cid not in chosen: raise HTTPException(422, f"unknown option: {cid}")
+        g, c = chosen[cid]; per_group[g.id] = per_group.get(g.id, 0) + 1; unit += c.price_delta_minor
+    for g in item.option_groups:
+        n = per_group.get(g.id, 0)
+        if n < g.min_select or n > g.max_select:
+            raise HTTPException(422, f"'{g.name}': select between {g.min_select} and {g.max_select}")
+    return item, unit, [chosen[c][1].name for c in line.choice_ids]
+
+@app.post("/api/checkout/simulate")
+def checkout(c: Checkout):
+    # PLUG-IN: Stripe Payment Element replaces this. Server receives a payment_method id, never a PAN.
+    s = TENANTS.get(c.tenant_id)
+    if not s: raise HTTPException(404, "tenant not found")
+    if not re.fullmatch(r"\d{4}", c.card_last4): raise HTTPException(422, "card_last4 required")
+    total, summary = 0, []
+    for ln in c.lines:
+        item, unit, names = price_line(s, ln)
+        total += unit * ln.qty
+        summary.append(f"{item.name} ({', '.join(names)})" if names else item.name)
+    return {"order_id": "SIM-" + uuid.uuid4().hex[:8].upper(), "status": "SIMULATED_PAID",
+            "total_minor": total, "currency": s.currency,
+            "card": f"{c.card_brand} .... {c.card_last4}", "items": summary,
+            "note": "Demo simulation - no real payment was processed."}
+
+@app.get("/t/{tid}/manifest.webmanifest")
+def manifest(tid: str):
+    s = TENANTS.get(tid)
+    if not s: raise HTTPException(404, "tenant not found")
+    return JSONResponse({"name": s.display_name, "short_name": s.display_name[:12], "start_url": f"/t/{tid}",
+        "display": "standalone", "background_color": "#ffffff", "theme_color": s.primary_color, "icons": []},
+        media_type="application/manifest+json")
+
+@app.get("/t/{tid}/export.json")
+def export(tid: str):
+    s = TENANTS.get(tid)
+    if not s: raise HTTPException(404, "tenant not found")
+    b = "com.factory." + slug(s.display_name).replace("-", "")
+    return {"spec_hash": spec_hash(s), "tenant_spec": s.model_dump(),
+            "pwa": {"manifest": f"/t/{tid}/manifest.webmanifest", "installable": True},
+            "ios": {"bundle_id": b, "display_name": s.display_name, "account_owner": "merchant (post-hackathon)"},
+            "android": {"package": b, "display_name": s.display_name, "account_owner": "merchant (post-hackathon)"},
+            "store_metadata": {"name": s.display_name, "subtitle": s.tagline},
+            "payments": {"provider": "stripe", "mode": "simulated", "card_data_on_server": False}}
+
+@app.get("/sw.js")
+def sw():
+    return PlainTextResponse("self.addEventListener('fetch',e=>{}); // PLUG-IN: offline cache", media_type="application/javascript")
+
+# ---------------- Studio ----------------
+STUDIO = r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>App Factory - Studio</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;background:#0b1020;color:#e5e7eb}
+header.top{padding:24px 34px;display:flex;justify-content:space-between;align-items:center}
+.logo{font-size:22px;font-weight:800}.logo span{color:#a78bfa}.pill{border:1px solid #374151;padding:8px 14px;border-radius:99px;font-size:13px;color:#9ca3af}
+.wrap{display:grid;grid-template-columns:1.12fr .88fr;gap:26px;padding:0 34px 40px;max-width:1440px;margin:auto}
+@media(max-width:980px){.wrap{grid-template-columns:1fr}}
+.card{background:#111827;border:1px solid #1f2937;border-radius:20px;padding:22px}
+h2{margin:22px 0 4px;font-size:19px}h2:first-child{margin-top:0}.sub{color:#9ca3af;font-size:13.5px;margin:4px 0 10px}
+label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#9ca3af;display:block;margin:12px 0 5px}
+input,select,textarea{width:100%;background:#0b1020;border:1px solid #374151;color:#fff;border-radius:11px;padding:10px 11px;font-size:14.5px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:11px}.row3{display:grid;grid-template-columns:2fr 1fr 1fr;gap:9px}
+.box{border:1px solid #374151;border-radius:14px;padding:13px;margin-top:11px;background:#0f172a}
+button{cursor:pointer;border:0;border-radius:11px;padding:11px 16px;font-weight:700;background:#1f2937;color:#e5e7eb}
+.primary{background:linear-gradient(135deg,#7c3aed,#4f46e5);color:#fff;width:100%;font-size:16px;margin-top:14px}
+.danger{background:#7f1d1d;color:#fecaca}.small{padding:7px 11px;font-size:13px}
+a{color:#a78bfa}.ok{background:#052e16;border:1px solid #166534;padding:14px;border-radius:12px;margin-top:14px;display:none;white-space:pre-wrap}
+.hint{font-size:12px;color:#9ca3af;white-space:pre-wrap;background:#0b1020;border:1px dashed #374151;border-radius:10px;padding:9px;margin-top:6px}
+.phone{width:350px;margin:auto;background:#000;border-radius:44px;padding:12px;box-shadow:0 30px 80px rgba(0,0,0,.5);position:sticky;top:18px}
+.screen{background:#f8fafc;color:#111;border-radius:34px;overflow:hidden;height:680px;overflow-y:auto}
+.heroWrap{position:relative;height:230px;background:#333;overflow:hidden}
+.heroWrap img,.heroWrap video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.25),rgba(0,0,0,.45))}
+.htxt{position:absolute;cursor:grab;line-height:1.15;padding:3px 5px;border-radius:6px;touch-action:none;user-select:none;word-break:break-word;z-index:3}
+.htxt:active{cursor:grabbing}.htxt.sel{outline:2px dashed #f59e0b;background:rgba(0,0,0,.15)}
+.rh{position:absolute;right:-9px;bottom:-9px;width:18px;height:18px;border-radius:50%;background:#f59e0b;border:2px solid #fff;cursor:nwse-resize;display:none;z-index:4}
+.htxt.sel .rh{display:block}
+.menuBtn{position:absolute;top:12px;right:12px;z-index:6;background:rgba(0,0,0,.55);color:#fff;border-radius:11px;padding:9px 13px;font-size:16px}
+.menuDrop{position:absolute;top:52px;right:12px;z-index:6;background:#fff;border-radius:13px;box-shadow:0 18px 40px rgba(0,0,0,.3);min-width:160px;display:none;overflow:hidden}
+.menuDrop.open{display:block}.menuDrop a{display:block;padding:11px 15px;color:#111;text-decoration:none;font-size:14px}.menuDrop a.act{font-weight:800;background:#ede9fe}
+.ticker{background:#111827;color:#fde68a;overflow:hidden;white-space:nowrap;padding:9px 0;font-size:13.5px}
+.tickerTrack{display:inline-block;animation:tick 22s linear infinite}.ticker a{color:#fde68a;text-decoration:none;margin:0 28px;font-weight:600}
+@keyframes tick{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+.pageTitle{padding:16px 16px 2px;font-size:23px;font-weight:800}.pageSub{padding:0 16px 8px;color:#64748b;font-size:13px}
+.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 14px}
+.prod{border:1px solid #e5e7eb;border-radius:14px;overflow:hidden;background:#fff}.prod img{width:100%;height:84px;object-fit:cover}.prod div{padding:8px}.price{font-weight:800}
+</style></head><body>
+<header class=top><div class=logo>App<span>Factory</span> Studio</div><div class=pill>Importer v4.3 - Nav-aware crawl - AI OFF</div></header>
+<div class=wrap>
+<section class=card>
+ <h2>0 - Import from your existing website</h2>
+ <p class=sub>Crawls navigation, sitemap and every same-site page recursively, then pre-fills items, services and options. Only import sites you own or may reuse.</p>
+ <label>MASTER URL</label>
+ <input id=masterUrl value="https://pizzacrossing.com/">
+ <button class=primary style="margin-top:12px" onclick="importUrl(this)">Crawl entire site &amp; build my draft</button>
+ <div class=ok id=importStatus></div>
+
+ <h2>1 - Business</h2>
+ <label>Business name</label><input id=name value="Sunny Side Bakery">
+ <label>Tagline</label><input id=tagline value="Fresh bread &amp; pastries every morning">
+ <div class=row><div><label>Type</label><select id=archetype><option>restaurant</option><option>retail</option><option>services</option><option>print_on_demand</option></select></div>
+ <div><label>Currency</label><select id=currency><option>USD</option><option>EUR</option><option>GBP</option></select></div></div>
+ <div class=row><div><label>Brand color</label><input id=primary type=color value="#7c3aed"></div>
+ <div><label>Accent color</label><input id=accent type=color value="#f59e0b"></div></div>
+
+ <h2>2 - Header / Hero</h2>
+ <label>Hero media URL</label><input id=heroUrl value="https://images.unsplash.com/photo-1509440159596-0249088772ff?w=1600">
+ <div class=row><div><label>Media type</label><select id=heroType><option value="image">Image</option><option value="video">Video</option></select></div>
+ <div><label>Upload image / video</label><input id=heroFile type=file accept="image/*,video/*"></div></div>
+ <label>Hero text - click in phone, drag to move, orange dot resizes</label>
+ <div id=textEditors></div><button class=small onclick=addText()>+ Add text</button>
+ <div class=row3 style="margin-top:10px"><div><label>Font size</label><input id=selSize type=range min=11 max=52></div>
+ <div><label>Color</label><input id=selColor type=color></div>
+ <div><label>Align</label><select id=selAlign><option>left</option><option>center</option><option>right</option></select></div></div>
+ <label><input id=selBold type=checkbox style="width:auto"> Bold selected text</label>
+
+ <h2>3 - Pages &amp; menu</h2>
+ <div id=pageEditors></div><button class=small onclick=addPage()>+ Add page</button>
+
+ <h2>4 - Ticker</h2>
+ <div id=tickerEditors></div><button class=small onclick=addTicker()>+ Add ticker entry</button>
+
+ <h2>5 - Catalog (priced items + options)</h2>
+ <div class=hint>OPTIONS FORMAT - one group per block, blocks separated by a line containing ---
+Group Name | required or optional | single or multi
+Choice Name | +1.50
+
+Example:
+Size | required | single
+Small | +0
+Large | +4.00
+---
+Toppings | optional | multi
+Pepperoni | +1.50
+Extra Cheese | +1.00</div>
+ <div id=items></div><button class=small onclick=addItem()>+ Add item</button>
+
+ <h2>6 - Services (unpriced offerings)</h2><div id=services></div>
+ <button class=small onclick="addService()">+ Add service</button>
+
+ <button class=primary onclick=publish()>Publish my app</button>
+ <div class=ok id=ok></div>
+ <p class=sub style="margin-top:16px">Demo: <a href="/t/gt4-prints">GT-4 Art Prints</a> - <a href="/docs">API</a></p>
+</section>
+
+<section><div class=phone><div class=screen>
+ <div class=heroWrap id=pHero>
+   <button class=menuBtn onclick="document.getElementById('pMenu').classList.toggle('open')">Menu</button>
+   <div class=menuDrop id=pMenu></div>
+ </div>
+ <div class=ticker><div class=tickerTrack id=pTicker></div></div>
+ <div class=pageTitle id=pTitle></div><div class=pageSub>Page content</div>
+ <div id=pBody></div>
+</div></div>
+<p style="text-align:center;color:#9ca3af;font-size:13px">Live simulator - click hero text - drag - resize</p></section>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const slug=s=>(s||'item').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')||'item';
+let H=[{id:'t1',text:'Sunny Side Bakery',x:7,y:13,w:86,font_size:31,color:'#ffffff',align:'left',bold:true},
+       {id:'t2',text:'Fresh bread & pastries every morning',x:7,y:47,w:80,font_size:16,color:'#ffffff',align:'left',bold:false}];
+let sel='t1', P=[{id:'home',title:'Home',kind:'catalog',categories:''}], T=[], SV=[], pPage='home', heroData='';
+function selObj(){return H.find(t=>t.id===sel)||H[0]}
+function renderTextEditors(){$('textEditors').innerHTML=H.map(t=>`<div class=box>
+ <input value="${esc(t.text)}" oninput="updText('${t.id}',this.value)">
+ <div style="margin-top:8px;display:flex;gap:8px"><button class=small onclick="selectText('${t.id}')">Select in phone</button>
+ <button class="small danger" onclick="delText('${t.id}')">Delete</button></div></div>`).join('');syncSelControls()}
+function updText(id,v){const t=H.find(x=>x.id===id);if(t){t.text=v;renderPreview()}}
+function selectText(id){sel=id;syncSelControls();renderPreview()}
+function delText(id){H=H.filter(x=>x.id!==id);if(sel===id)sel=H[0]?.id;renderTextEditors();renderPreview()}
+function addText(){const t={id:'t'+Date.now(),text:'New text - click me',x:10,y:55,w:70,font_size:18,color:'#ffffff',align:'left',bold:false};H.push(t);sel=t.id;renderTextEditors();renderPreview()}
+function syncSelControls(){const t=selObj();if(!t)return;$('selSize').value=t.font_size;$('selColor').value=t.color;$('selAlign').value=t.align;$('selBold').checked=!!t.bold}
+$('selSize').oninput=e=>{const t=selObj();if(t){t.font_size=+e.target.value;renderPreview()}};
+$('selColor').oninput=e=>{const t=selObj();if(t){t.color=e.target.value;renderPreview()}};
+$('selAlign').onchange=e=>{const t=selObj();if(t){t.align=e.target.value;renderPreview()}};
+$('selBold').onchange=e=>{const t=selObj();if(t){t.bold=e.target.checked;renderPreview()}};
+function renderPageEditors(){$('pageEditors').innerHTML=P.map((p,i)=>`<div class=box><div class=row3>
+ <input value="${esc(p.title)}" placeholder="Menu title" oninput="P[${i}].title=this.value;P[${i}].id=slug(this.value);renderPreview()">
+ <select onchange="P[${i}].kind=this.value;renderPreview()">${['catalog','services'].map(k=>`<option ${p.kind===k?'selected':''}>${k}</option>`).join('')}</select>
+ <input value="${esc(p.categories)}" placeholder="Categories (catalog)" oninput="P[${i}].categories=this.value;renderPreview()"></div>
+ <button class="small danger" style="margin-top:8px" onclick="P.splice(${i},1);renderPageEditors();renderPreview()">Delete page</button></div>`).join('')}
+function addPage(){P.push({id:'page-'+Date.now(),title:'New Page',kind:'catalog',categories:''});renderPageEditors();renderPreview()}
+function itemOptions(){return collectItems().map(i=>`<option value="${slug(i.name)}">${esc(i.name)}</option>`).join('')}
+function pageOptions(){return P.map(p=>`<option value="${p.id}">${esc(p.title)}</option>`).join('')}
+function renderTickerEditors(){$('tickerEditors').innerHTML=T.map((t,i)=>`<div class=box>
+ <input value="${esc(t.text)}" placeholder="Ticker text" oninput="T[${i}].text=this.value;renderPreview()">
+ <div class=row style="margin-top:8px"><select onchange="T[${i}].target_type=this.value;renderTickerEditors();renderPreview()">
+  ${['item','page','url'].map(k=>`<option ${t.target_type===k?'selected':''}>${k}</option>`).join('')}</select>
+  ${t.target_type==='item'?`<select onchange="T[${i}].target=this.value;renderPreview()">${itemOptions()}</select>`
+   :t.target_type==='page'?`<select onchange="T[${i}].target=this.value;renderPreview()">${pageOptions()}</select>`
+   :`<input value="${esc(t.target)}" placeholder="https://..." oninput="T[${i}].target=this.value;renderPreview()">`}</div>
+ <button class="small danger" style="margin-top:8px" onclick="T.splice(${i},1);renderTickerEditors();renderPreview()">Delete</button></div>`).join('')}
+function addTicker(){T.push({id:'k'+Date.now(),text:'New announcement',target_type:'page',target:P[0]?.id||'home'});renderTickerEditors();renderPreview()}
+const fmtOpts=gs=>(gs||[]).map(g=>[`${g.name} | ${g.required?'required':'optional'} | ${g.max_select>1?'multi':'single'}`,
+ ...g.choices.map(c=>`${c.name} | +${(c.price_delta_minor/100).toFixed(2)}`)].join('\n')).join('\n---\n');
+function parseOpts(txt){const groups=[];
+ (txt||'').split(/^\s*---\s*$/m).map(b=>b.trim()).filter(Boolean).forEach(block=>{
+  const lines=block.split('\n').map(x=>x.trim()).filter(Boolean);if(!lines.length)return;
+  const head=lines[0].split('|').map(x=>x.trim());
+  const choices=lines.slice(1).map(l=>{const[a,b]=l.split('|').map(x=>x.trim());
+   return{name:a,price_delta_minor:Math.round(parseFloat((b||'0').replace('+',''))*100)||0}}).filter(c=>c.name);
+  if(choices.length)groups.push({name:head[0]||'Options',required:(head[1]||'').toLowerCase()==='required',
+   min_select:(head[1]||'').toLowerCase()==='required'?1:0,max_select:(head[2]||'').toLowerCase()==='multi'?99:1,choices})});
+ return groups}
+function addItem(d={}){const div=document.createElement('div');div.className='box';div.innerHTML=`
+ <div class=row3><input class="i-name" placeholder="Item name" value="${esc(d.name||'')}"><input class="i-price" type="number" step="0.01" placeholder="Price $" value="${d.price??''}"><input class="i-cat" placeholder="Category" value="${esc(d.category||'Featured')}"></div>
+ <input class="i-desc" placeholder="Description" style="margin-top:8px" value="${esc(d.description||'')}">
+ <input class="i-img" placeholder="Image URL" style="margin-top:8px" value="${esc(d.image||'')}">
+ <label>Options - groups &amp; choices</label>
+ <textarea class="i-opts" rows="5" placeholder="Size | required | single">${esc(d.options_text??fmtOpts(d.option_groups))}</textarea>
+ <input type="file" accept="image/*" style="margin-top:8px" onchange="up(this)">
+ <button class="small danger" style="margin-top:8px" onclick="this.parentElement.remove();refresh()">Remove</button>`;
+ $('items').appendChild(div);div.querySelectorAll('input,textarea').forEach(x=>x.addEventListener('input',refresh));refresh()}
+function addService(d={}){SV.push({name:d.name||'',description:d.description||'',image:d.image||'',price_note:d.price_note||'Request a quote'});renderServices();renderPreview()}
+function renderServices(){$('services').innerHTML=SV.map((s,i)=>`<div class=box>
+ <input placeholder="Service name" value="${esc(s.name)}" oninput="SV[${i}].name=this.value;renderPreview()">
+ <input placeholder="Description" style="margin-top:8px" value="${esc(s.description)}" oninput="SV[${i}].description=this.value;renderPreview()">
+ <div class=row style="margin-top:8px"><input placeholder="Image URL" value="${esc(s.image)}" oninput="SV[${i}].image=this.value;renderPreview()">
+ <input placeholder="Price note" value="${esc(s.price_note)}" oninput="SV[${i}].price_note=this.value;renderPreview()"></div>
+ <button class="small danger" style="margin-top:8px" onclick="SV.splice(${i},1);renderServices();renderPreview()">Delete</button></div>`).join('')}
+function up(inp){const f=inp.files[0];if(!f)return;const r=new FileReader();r.onload=e=>{inp.parentElement.querySelector('.i-img').value=e.target.result;refresh()};r.readAsDataURL(f)}
+$('heroFile').onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=ev=>{heroData=ev.target.result;$('heroType').value=f.type.startsWith('video')?'video':'image';renderPreview()};r.readAsDataURL(f)};
+$('heroUrl').addEventListener('input',()=>{heroData='';renderPreview()});$('heroType').addEventListener('change',renderPreview);
+['name','tagline','primary','accent'].forEach(id=>$(id).addEventListener('input',renderPreview));
+function collectItems(){return[...document.querySelectorAll('#items .box')].map(el=>({name:el.querySelector('.i-name').value,
+ price_minor:Math.round(parseFloat(el.querySelector('.i-price').value||0)*100),category:el.querySelector('.i-cat').value||'Featured',
+ description:el.querySelector('.i-desc').value,image:el.querySelector('.i-img').value,
+ option_groups:parseOpts(el.querySelector('.i-opts').value)})).filter(i=>i.name)}
+function collect(){return{display_name:$('name').value,tagline:$('tagline').value,archetype:$('archetype').value,currency:$('currency').value,
+ primary_color:$('primary').value,accent_color:$('accent').value,hero_media:heroData||$('heroUrl').value,hero_media_type:$('heroType').value,
+ header_texts:H,pages:P.map(p=>({id:p.id||slug(p.title),title:p.title,kind:p.kind,categories:p.categories.split(',').map(x=>x.trim()).filter(Boolean)})),
+ ticker_items:T,items:collectItems(),services:SV.filter(s=>s.name)}}
+function renderPreview(){const s=collect(),hero=$('pHero');
+ hero.querySelectorAll('img,video,.shade,.htxt').forEach(e=>e.remove());
+ const media=s.hero_media_type==='video'?`<video src="${esc(s.hero_media)}" autoplay muted loop playsinline></video>`:`<img src="${esc(s.hero_media)}">`;
+ hero.insertAdjacentHTML('afterbegin',media+'<div class=shade></div>');
+ H.forEach(t=>{const el=document.createElement('div');el.className='htxt'+(t.id===sel?' sel':'');
+  el.style.cssText=`left:${t.x}%;top:${t.y}%;width:${t.w}%;font-size:${t.font_size}px;color:${t.color};text-align:${t.align};font-weight:${t.bold?800:400}`;
+  el.innerHTML=esc(t.text)+'<span class=rh></span>';makeDraggable(el,t);hero.appendChild(el)});
+ $('pMenu').innerHTML=s.pages.map(p=>`<a href="#" class="${p.id===pPage?'act':''}" onclick="pPage='${p.id}';document.getElementById('pMenu').classList.remove('open');renderPreview();return false">${esc(p.title)}</a>`).join('');
+ const links=s.ticker_items.map(t=>`<a href="#" onclick="previewTick('${t.target_type}','${esc(t.target)}');return false">${esc(t.text)}</a>`).join('');
+ $('pTicker').innerHTML=(links+links)||'No announcements';
+ const page=s.pages.find(p=>p.id===pPage)||s.pages[0];pPage=page.id;$('pTitle').textContent=page.title;
+ let body='';
+ if(page.kind==='services'){
+  body=`<div class=pgrid>${s.services.map(v=>`<div class=prod>${v.image?`<img src="${esc(v.image)}">`:''}<div><b>${esc(v.name)}</b><br><small>${esc(v.description)}</small><br><span class=price>${esc(v.price_note)}</span></div></div>`).join('')||'<p>No services yet.</p>'}</div>`;
+ }else{
+  const its=(!page.categories.length)?s.items:s.items.filter(i=>page.categories.includes(i.category));
+  body=`<div class=pgrid>${its.map(i=>`<div class=prod>${i.image?`<img src="${esc(i.image)}">`:''}<div><b>${esc(i.name)}</b><br><small>${esc(i.category)}</small><br><span class=price>$${(i.price_minor/100).toFixed(2)}</span>${i.option_groups.length?'<br><small>Customizable</small>':''}</div></div>`).join('')||'<p>No items on this page.</p>'}</div>`;
+ }
+ $('pBody').innerHTML=body}
+function previewTick(type,target){if(type==='page'){pPage=target;renderPreview()}else if(type==='url'&&target)window.open(target,'_blank');else renderPreview()}
+function makeDraggable(el,t){el.addEventListener('pointerdown',e=>{sel=t.id;syncSelControls();let wrap=$('pHero').getBoundingClientRect();
+  let mode=e.target.classList.contains('rh')?'resize':'move',sx=e.clientX,sy=e.clientY,sw=t.w,sf=t.font_size;
+  document.querySelectorAll('.htxt').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');e.preventDefault();
+  const mv=ev=>{const dx=(ev.clientX-sx)/wrap.width*100,dy=(ev.clientY-sy)/wrap.height*100;
+   if(mode==='move'){t.x=Math.min(95,Math.max(0,t.x+dx));t.y=Math.min(88,Math.max(0,t.y+dy))}
+   else{t.w=Math.min(96,Math.max(18,sw+dx));t.font_size=Math.round(Math.min(52,Math.max(11,sf+dx*.45)));sw=t.w;sf=t.font_size;syncSelControls()}
+   sx=ev.clientX;sy=ev.clientY;el.style.left=t.x+'%';el.style.top=t.y+'%';el.style.width=t.w+'%';el.style.fontSize=t.font_size+'px'};
+  const up=()=>{document.removeEventListener('pointermove',mv);document.removeEventListener('pointerup',up)};
+  document.addEventListener('pointermove',mv);document.addEventListener('pointerup',up)})}
+function refresh(){renderTickerEditors();renderPreview()}
+async function importUrl(btn){
+ const url=$('masterUrl').value.trim();if(!url){alert('Paste a Master URL first');return}
+ const st=$('importStatus');btn.disabled=true;btn.textContent='Crawling entire site...';st.style.display='block';
+ st.textContent='Reading navigation and sitemap, crawling every page, extracting items, services and options...';
+ try{
+  const r=await fetch('/api/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  const d=await r.json();if(!r.ok){st.textContent='Import failed: '+(d.detail||'unknown error');return}
+  applyImportedDraft(d);
+  const per=Object.entries(d.debug?.per_page||{}).map(([u,c])=>`${u} -> ${c.items} items, ${c.services} services, ${c.option_groups} option groups, nav: ${c.nav_title||'-'}`).join('\n');
+  st.textContent=`Imported ${d.items_found} priced items (${d.items_with_options} with options) and ${d.services_found} services.\nNav pages: ${(d.debug?.nav_pages||[]).join(', ')}\nPages crawled (${(d.debug?.pages_crawled||[]).length}):\n${per}`+
+   (d.warnings.length?'\n'+d.warnings.join('\n'):'\nReview below, edit anything, then Publish.');
+ }catch(e){st.textContent='Import failed: '+e}
+ finally{btn.disabled=false;btn.textContent='Crawl entire site & build my draft'}}
+function applyImportedDraft(d){const s=d.draft;
+ $('name').value=s.display_name||'';$('tagline').value=s.tagline||'';$('archetype').value=s.archetype||'restaurant';
+ heroData='';$('heroUrl').value=s.hero_media||'';$('heroType').value=s.hero_media_type||'image';
+ if(s.header_texts&&s.header_texts.length){H=s.header_texts;sel=H[0].id}
+ P=(s.pages||[]).map(p=>({id:p.id,title:p.title,kind:p.kind||'catalog',categories:(p.categories||[]).join(', ')}));
+ if(!P.length)P=[{id:'home',title:'Home',kind:'catalog',categories:''}];pPage=P[0].id;
+ T=(s.ticker_items||[]).map(t=>({id:t.id,text:t.text,target_type:t.target_type,target:t.target}));
+ SV=(s.services||[]);
+ $('items').innerHTML='';
+ (s.items||[]).forEach(i=>addItem({name:i.name,price:(i.price_minor/100).toFixed(2),category:i.category,description:i.description,image:i.image,option_groups:i.option_groups}));
+ if(!(s.items||[]).length)addItem({});
+ renderServices();renderTextEditors();renderPageEditors();renderTickerEditors();renderPreview()}
+async function publish(){const r=await fetch('/api/tenants',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
+ const d=await r.json();if(!r.ok){alert(JSON.stringify(d));return}const ok=$('ok');ok.style.display='block';
+ ok.innerHTML=`Published! <a href="${d.storefront}" target=_blank>Open live app</a> - <a href="${d.export}" target=_blank>iOS/Android export</a><br>Spec hash: ${d.spec_hash}`;window.open(d.storefront,'_blank')}
+addItem({name:'Sourdough Loaf',price:8.50,category:'Bakery',description:'Naturally leavened, baked daily.',image:'https://images.unsplash.com/photo-1585478259715-876acc5be8eb?w=900'});
+renderServices();renderTextEditors();renderPageEditors();renderTickerEditors();renderPreview();
+</script></body></html>"""
+
+# ---------------- Storefront ----------------
+STOREFRONT = r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<link id=mani rel=manifest><title>Store</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;background:#f8fafc;color:#0f172a}
+.heroWrap{position:relative;min-height:340px;color:#fff;overflow:hidden;background:#111}
+.heroWrap>img,.heroWrap>video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.22),rgba(0,0,0,.48))}
+.htxt{position:absolute;line-height:1.15;word-break:break-word}
+.menuBtn{position:absolute;top:16px;right:16px;z-index:8;background:rgba(0,0,0,.55);color:#fff;border:0;border-radius:12px;padding:11px 15px;font-size:17px;cursor:pointer}
+.menuDrop{position:absolute;top:60px;right:16px;z-index:8;background:#fff;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.3);min-width:190px;display:none;overflow:hidden}
+.menuDrop.open{display:block}.menuDrop a{display:block;padding:13px 17px;color:#111;text-decoration:none}.menuDrop a:hover{background:#f1f5f9}.menuDrop a.act{font-weight:800;background:#ede9fe}
+.ticker{background:#111827;color:#fde68a;overflow:hidden;white-space:nowrap;padding:11px 0}
+.tickerTrack{display:inline-block;animation:tick 24s linear infinite}.ticker a{color:#fde68a;text-decoration:none;margin:0 30px;font-weight:600}
+@keyframes tick{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+.wrap{max-width:1120px;margin:auto;padding:22px}
+.pageTitle{font-size:32px;font-weight:800;margin:6px 0 2px}.pageSub{color:#64748b;margin-bottom:14px}
+.tools input{padding:12px;border:1px solid #cbd5e1;border-radius:12px;font-size:15px;width:100%;max-width:420px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:18px;margin-top:16px}
+.card{background:#fff;border-radius:18px;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,.07)}.card img{width:100%;height:175px;object-fit:cover}.card div{padding:16px}
+.card.flash{outline:3px solid #f59e0b}
+button{cursor:pointer;border:0;border-radius:12px;padding:11px 16px;font-weight:700;background:#111827;color:#fff}
+.cartbtn{position:fixed;right:20px;bottom:20px;border-radius:99px;padding:16px 22px;box-shadow:0 15px 40px rgba(0,0,0,.25);z-index:9}
+.drawer{position:fixed;top:0;right:-430px;width:400px;max-width:92vw;height:100%;background:#fff;box-shadow:-20px 0 60px rgba(0,0,0,.2);transition:.3s;padding:24px;overflow:auto;z-index:15}
+.drawer.open{right:0}.line{display:flex;justify-content:space-between;gap:10px;margin:12px 0}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;place-items:center;z-index:20}.modal.open{display:grid}
+.box{background:#fff;border-radius:20px;padding:28px;width:460px;max-width:94vw;max-height:92vh;overflow:auto}
+.box input,.box textarea{width:100%;margin:6px 0 12px;padding:11px;border:1px solid #cbd5e1;border-radius:11px}
+.err{color:#b91c1c;font-size:13px;min-height:18px}.ok{background:#ecfdf5;border:1px solid #10b981;padding:16px;border-radius:14px}
+.optgroup{border:1px solid #e5e7eb;border-radius:14px;padding:13px;margin:12px 0}.optgroup legend{font-weight:800;padding:0 6px}
+.choice{display:flex;justify-content:space-between;gap:10px;padding:7px 0;font-size:15px}.choice input{width:auto;margin:0 8px 0 0}
+</style></head><body>
+<header class=heroWrap id=hero>
+ <button class=menuBtn onclick="document.getElementById('menu').classList.toggle('open')">Menu</button>
+ <nav class=menuDrop id=menu></nav>
+</header>
+<div class=ticker><div class=tickerTrack id=ticker></div></div>
+<div class=wrap>
+ <div class=pageTitle id=pageTitle>Loading...</div><div class=pageSub id=pageSub></div>
+ <div id=body></div>
+</div>
+<button class=cartbtn id=cartBtn onclick="toggleCart(true)">Cart - $0.00</button>
+
+<aside class=drawer id=drawer><h2>Your cart</h2><div id=lines></div><h3 id=total></h3>
+<button style="width:100%" onclick=openCheckout()>Checkout</button>
+<button style="width:100%;background:#e5e7eb;color:#111;margin-top:8px" onclick="toggleCart(false)">Continue shopping</button></aside>
+
+<div class=modal id=itemModal><div class=box>
+ <h2 id=imName style="margin-top:0"></h2><p id=imDesc style="color:#64748b"></p>
+ <div id=imGroups></div>
+ <label>Quantity</label><input id=imQty type=number value=1 min=1>
+ <label>Special instructions (optional)</label><textarea id=imNotes rows=2 placeholder="e.g. light sauce, allergy note..."></textarea>
+ <div class=err id=imErr></div>
+ <button id=imAdd style="width:100%" onclick=confirmItem()>Add to cart</button>
+ <button style="width:100%;background:#e5e7eb;color:#111;margin-top:8px" onclick="document.getElementById('itemModal').classList.remove('open')">Cancel</button>
+</div></div>
+
+<div class=modal id=modal><div class=box><h2 style="margin-top:0">Secure checkout <small style="color:#64748b">(simulated)</small></h2>
+<label>Full name</label><input id=cname value="Demo Buyer"><label>Email</label><input id=email value="demo@example.com">
+<label>Card number</label><input id=card inputmode=numeric placeholder="4242 4242 4242 4242">
+<label>Expiry (MM/YY)</label><input id=exp placeholder="12/30"><label>CVC</label><input id=cvc inputmode=numeric placeholder="123">
+<div class=err id=err></div><button id=pay style="width:100%" onclick=pay()>Pay now</button>
+<p style="font-size:12px;color:#64748b">Demo only: validated in your browser (Luhn + expiry). No charge; full number never leaves this page. Invalid test: 4242 4242 4242 4241.</p>
+<button style="width:100%;background:#e5e7eb;color:#111" onclick="document.getElementById('modal').classList.remove('open')">Cancel</button>
+<div id=result></div></div></div>
+
+<script>
+const tid=location.pathname.split('/')[2];
+let spec=null,cart=JSON.parse(localStorage.getItem('cart2-'+tid)||'[]'),pageId=null,flashId=null,curItem=null;
+const $=id=>document.getElementById(id);
+const esc=s=>(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const money=c=>'$'+(c/100).toFixed(2);
+async function load(){spec=await(await fetch('/api/tenants/'+tid)).json();
+ document.title=spec.display_name;$('mani').href=`/t/${tid}/manifest.webmanifest`;
+ const h=$('hero');const media=spec.hero_media_type==='video'
+  ?`<video src="${esc(spec.hero_media)}" autoplay muted loop playsinline></video>`:`<img src="${esc(spec.hero_media)}">`;
+ h.insertAdjacentHTML('afterbegin',media+'<div class=shade></div>'+spec.header_texts.map(t=>
+  `<div class=htxt style="left:${t.x}%;top:${t.y}%;width:${t.w}%;font-size:${t.font_size}px;color:${t.color};text-align:${t.align};font-weight:${t.bold?800:400}">${esc(t.text)}</div>`).join(''));
+ const links=spec.ticker_items.map(t=>`<a href="#" onclick="tickGo('${t.target_type}','${esc(t.target)}');return false">${esc(t.text)}</a>`).join('');
+ $('ticker').innerHTML=(links+links)||'Welcome';
+ pageId=spec.pages[0].id;renderMenu();render();
+ if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{})}
+function page(){return spec.pages.find(p=>p.id===pageId)||spec.pages[0]}
+function pageItems(p){return(!p.categories||!p.categories.length)?spec.items:spec.items.filter(i=>p.categories.includes(i.category))}
+function renderMenu(){$('menu').innerHTML=spec.pages.map(p=>`<a href="#" class="${p.id===pageId?'act':''}" onclick="goPage('${p.id}');return false">${esc(p.title)}</a>`).join('')}
+function goPage(id){pageId=id;$('menu').classList.remove('open');flashId=null;renderMenu();render();window.scrollTo({top:360,behavior:'smooth'})}
+function tickGo(type,target){if(type==='page')goPage(target);
+ else if(type==='url'){if(target)window.open(target,'_blank')}
+ else{const it=spec.items.find(i=>i.id===target);if(!it){const sv=spec.pages.find(p=>p.kind==='services');if(sv)goPage(sv.id);return}
+  const pg=spec.pages.find(p=>p.kind!=='services'&&(!p.categories.length||p.categories.includes(it.category)))||spec.pages[0];
+  pageId=pg.id;flashId=it.id;renderMenu();render();
+  setTimeout(()=>{const el=document.getElementById('item-'+it.id);if(el)el.scrollIntoView({behavior:'smooth',block:'center'})},60)}}
+function render(){const p=page();pageId=p.id;$('pageTitle').textContent=p.title;$('pageSub').textContent=spec.display_name+' - '+p.title;const B=$('body');
+ if(p.kind==='services'){
+  B.innerHTML=`<div class=grid>${(spec.services||[]).map(s=>`<article class=card>${s.image?`<img src="${esc(s.image)}">`:''}<div><h3 style="margin:6px 0">${esc(s.name)}</h3><p style="color:#64748b">${esc(s.description)}</p><b>${esc(s.price_note||'Request a quote')}</b></div></article>`).join('')||'<p>No services listed.</p>'}</div>`;
+ }else{
+  B.innerHTML=`<div class=tools><input id=q placeholder="Search on this page..." oninput=renderGrid()></div><div class=grid id=grid></div>`;renderGrid();
+ }
+ drawCart()}
+function renderGrid(){const p=page(),q=($('q')?.value||'').toLowerCase();
+ $('grid').innerHTML=pageItems(p).filter(i=>i.name.toLowerCase().includes(q)).map(i=>`<article class="card ${i.id===flashId?'flash':''}" id="item-${i.id}">
+ ${i.image?`<img src="${esc(i.image)}">`:''}<div><small>${esc(i.category)}</small><h3 style="margin:6px 0">${esc(i.name)}</h3>
+ <p style="color:#64748b">${esc(i.description)}</p><b>${money(i.price_minor)}</b>${i.option_groups?.length?' <small>- customizable</small>':''}<br>
+ <button style="margin-top:12px" onclick="startAdd('${i.id}')">${i.option_groups?.length?'Customize &amp; add':'Add to cart'}</button></div></article>`).join('')||'<p>No products on this page.</p>'}
+function startAdd(id){const it=spec.items.find(x=>x.id===id);if(!it)return;
+ if(!it.option_groups||!it.option_groups.length){pushLine(it,[],1,'');toggleCart(true);return}
+ curItem=it;$('imName').textContent=it.name;$('imDesc').textContent=it.description;$('imQty').value=1;$('imNotes').value='';$('imErr').textContent='';
+ $('imGroups').innerHTML=it.option_groups.map((g,gi)=>`<fieldset class=optgroup><legend>${esc(g.name)} ${g.required?'(required)':''} ${g.max_select>1?'(choose any)':''}</legend>
+  ${g.choices.map(c=>`<label class=choice><span><input type="${g.max_select>1?'checkbox':'radio'}" name="g${gi}" value="${esc(c.id)}">${esc(c.name)}</span><span>${c.price_delta_minor? '+'+money(c.price_delta_minor):'Included'}</span></label>`).join('')}
+ </fieldset>`).join('');
+ updateImPrice();$('itemModal').classList.add('open')}
+function selectedChoices(){if(!curItem)return[];const out=[];
+ curItem.option_groups.forEach((g,gi)=>{document.querySelectorAll(`input[name="g${gi}"]:checked`).forEach(inp=>{
+  const c=g.choices.find(x=>x.id===inp.value);if(c)out.push({group:g,choice:c})})});return out}
+function unitPrice(it,sel){return it.price_minor+sel.reduce((a,s)=>a+s.choice.price_delta_minor,0)}
+function updateImPrice(){if(!curItem)return;const sel=selectedChoices(),q=Math.max(1,+$('imQty').value||1);
+ $('imAdd').textContent=`Add ${q} to cart - ${money(unitPrice(curItem,sel)*q)}`}
+document.addEventListener('change',e=>{if(curItem)updateImPrice()});
+document.addEventListener('input',e=>{if(e.target.id==='imQty')updateImPrice()});
+function confirmItem(){const sel=selectedChoices();
+ for(const g of curItem.option_groups){const n=sel.filter(s=>s.group===g).length;
+  if(n<g.min_select||n>g.max_select){$('imErr').textContent=`Please choose for ${g.name} (min ${g.min_select}, max ${g.max_select}).`;return}}
+ pushLine(curItem,sel,Math.max(1,+$('imQty').value||1),$('imNotes').value.trim());
+ $('itemModal').classList.remove('open');toggleCart(true)}
+function pushLine(it,sel,qty,notes){const ids=sel.map(s=>s.choice.id).sort();
+ const key=it.id+'|'+ids.join(',')+'|'+notes;
+ const found=cart.find(l=>l.key===key);
+ if(found)found.qty+=qty;
+ else cart.push({key,item_id:it.id,name:it.name,qty,choice_ids:ids,
+   choice_names:sel.map(s=>s.choice.name),unit:unitPrice(it,sel),notes});
+ save();drawCart()}
+function setQty(idx,q){if(q<1)cart.splice(idx,1);else cart[idx].qty=q;save();drawCart()}
+function save(){localStorage.setItem('cart2-'+tid,JSON.stringify(cart))}
+function drawCart(){let total=0;
+ const html=cart.map((l,idx)=>{total+=l.unit*l.qty;return `<div class=line><span><b>${esc(l.name)}</b><br>
+  ${l.choice_names?.length?`<small>${esc(l.choice_names.join(', '))}</small><br>`:''}
+  ${l.notes?`<small>Note: ${esc(l.notes)}</small><br>`:''}
+  <small>${money(l.unit)} x <button onclick="setQty(${idx},${l.qty-1})">-</button> ${l.qty} <button onclick="setQty(${idx},${l.qty+1})">+</button></small></span><b>${money(l.unit*l.qty)}</b></div>`}).join('');
+ const L=$('lines');if(L){L.innerHTML=html||'<p>Your cart is empty.</p>';$('total').textContent='Total: '+money(total);$('cartBtn').textContent='Cart - '+money(total)}}
+function toggleCart(o){$('drawer').classList.toggle('open',o)}
+function openCheckout(){if(!cart.length){alert('Cart is empty');return}$('modal').classList.add('open')}
+function luhn(n){let s=0,d=false;for(let i=n.length-1;i>=0;i--){let x=+n[i];if(d){x*=2;if(x>9)x-=9}s+=x;d=!d}return n.length>=13&&s%10===0}
+function brand(n){return n.startsWith('4')?'Visa':n.startsWith('5')?'Mastercard':n.startsWith('3')?'Amex':'Card'}
+async function pay(){const num=$('card').value.replace(/\D/g,''),exp=$('exp').value,cvc=$('cvc').value.replace(/\D/g,'');let e='';
+ if(!luhn(num))e='Card number failed validation (Luhn check).';const m=exp.match(/^(\d{2})\/(\d{2})$/);
+ if(!e&&(!m||+m[1]<1||+m[1]>12||new Date(2000+ +m[2],+m[1])<=new Date()))e='Expiry must be a future MM/YY date.';
+ if(!e&&!/^\d{3,4}$/.test(cvc))e='CVC must be 3-4 digits.';if(e){$('err').textContent=e;return}
+ $('pay').textContent='Processing... (simulated)';await new Promise(r=>setTimeout(r,1200));
+ const lines=cart.map(l=>({item_id:l.item_id,qty:l.qty,choice_ids:l.choice_ids,notes:l.notes}));
+ const r=await fetch('/api/checkout/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tenant_id:tid,lines,customer_name:$('cname').value,email:$('email').value,card_brand:brand(num),card_last4:num.slice(-4)})});
+ const d=await r.json();$('pay').textContent='Pay now';if(!r.ok){$('err').textContent=JSON.stringify(d);return}
+ cart=[];save();drawCart();
+ $('result').innerHTML=`<div class=ok><h3>Order confirmed</h3><p>Order <b>${d.order_id}</b><br>${money(d.total_minor)} - ${d.card}<br>${(d.items||[]).map(esc).join('<br>')}<br>${d.note}</p></div>`}
+load();
+</script></body></html>"""
+
+@app.get("/", response_class=HTMLResponse)
+def home(): return STUDIO
+
+@app.get("/t/{tid}", response_class=HTMLResponse)
+def storefront(tid: str):
+    if tid not in TENANTS: raise HTTPException(404, "tenant not found")
+    return STOREFRONT
